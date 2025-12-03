@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -36,6 +38,16 @@ func lbHandler(w http.ResponseWriter, r *http.Request) {
 		peer.IncConn()
 		defer peer.DecConn()
 
+		// Broadcast traffic event
+		if hub != nil {
+			hub.Broadcast(WSMessage{
+				Type: "traffic",
+				Payload: map[string]string{
+					"url": peer.URL.String(),
+				},
+			})
+		}
+
 		// Forward the request
 		peer.ReverseProxy.ServeHTTP(w, r)
 		return
@@ -46,6 +58,7 @@ func lbHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 var serverPool core.ServerPool
+var hub *Hub
 
 // healthCheck pings the backends and updates their status
 func healthCheck(ctx context.Context, interval time.Duration) {
@@ -81,6 +94,16 @@ func healthCheck(ctx context.Context, interval time.Duration) {
 						status = "down"
 					}
 					log.Printf("Status change: %s [%s]", b.URL, status)
+
+					if hub != nil {
+						hub.Broadcast(WSMessage{
+							Type: "status",
+							Payload: map[string]string{
+								"url":    b.URL.String(),
+								"status": status,
+							},
+						})
+					}
 
 					b.SetAlive(alive)
 				}
@@ -160,6 +183,13 @@ func main() {
 		log.Fatal("Please provide one or more backends using -backends")
 	}
 
+	// Initialize Hub
+	hub = NewHub()
+	go hub.Run()
+
+	// Setup logging to broadcast to WS
+	log.SetOutput(io.MultiWriter(os.Stdout, &LogBroadcaster{Hub: hub}))
+
 	server, err := setupServer(serverList, port)
 	if err != nil {
 		log.Fatal(err)
@@ -203,6 +233,10 @@ func setupServer(serverList string, port int) (*http.Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", lbHandler)
 	mux.HandleFunc("/stats", statsHandler)
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		serveWs(hub, w, r)
+	})
+	mux.HandleFunc("/api/load-balancer/restart", restartHandler)
 
 	// Create HTTP server
 	server := &http.Server{
@@ -216,4 +250,20 @@ func setupServer(serverList string, port int) (*http.Server, error) {
 	}
 
 	return server, nil
+}
+
+func restartHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Reset backends status
+	for _, b := range serverPool.Backends {
+		b.SetAlive(true)
+	}
+
+	log.Println("Received restart command: Load Balancer state reset")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("Load Balancer restarted"))
 }
